@@ -108,13 +108,12 @@ K26_TOPK = 8
 K26_MODEL_DIM = 7168
 K26_INTER_DIM = 2048
 K26_QUANTS = ("a8w4",)
-# Muse Spark profiles (EP8 and EP4, a4w4): post-GEMM2 RMSNorm, separated W1, every large-input capacity.
-MUSE_SPARK_PROFILES = ((8, 32), (4, 64))
-MUSE_SPARK_TOPK = 8
-MUSE_SPARK_MODEL_DIM = 4096
-MUSE_SPARK_INTER_DIM = 4096
-MUSE_SPARK_QUANTS = ("a4w4",)
-MUSE_SPARK_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
+# DeepSeek-R1 (a4w4) / DeepSeek-V3 (a8w4) deployment profile (EP8 / epr32, topk8, d7168 / i2048, SiLU without a
+# SwiGLU clamp).
+R1_EXPERTS_PER_RANKS = (32,)
+R1_TOPK = 8
+R1_MODEL_DIM = 7168
+R1_INTER_DIM = 2048
 # DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
 # d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
 # builds the draft layers' instance at its max_num_tokens (the decode-capacity
@@ -222,8 +221,7 @@ def production_jobs(
     layers' topk-3 instances on each of those EP widths
     (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
     (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only),
-    MiniMax-M3.1 EP4 (``m31_mtprs``) and Muse Spark (a4w4 in ``quants`` only,
-    ``muse_spark_mtprs``).
+    MiniMax-M3.1 EP4 (``m31_mtprs``) and DeepSeek-R1 / V3.
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -300,20 +298,16 @@ def production_jobs(
         act=M31_ACT,
         combine_wire=M31_COMBINE_WIRE,
     )
-    for muse_world_size, muse_experts_per_rank in MUSE_SPARK_PROFILES:
-        jobs += default_jobs(
-            muse_spark_mtprs,
-            (muse_experts_per_rank,),
-            quants=tuple(q for q in quants if q in MUSE_SPARK_QUANTS),
-            world_size=muse_world_size,
-            topk=MUSE_SPARK_TOPK,
-            model_dim=MUSE_SPARK_MODEL_DIM,
-            inter_dim=MUSE_SPARK_INTER_DIM,
-            swiglu_limit=0.0,
-            post_gemm2_rmsnorm=True,
-            post_gemm2_rms_zero_centered=True,
-            w1_gate_up="separated",
-        )
+    jobs += default_jobs(
+        mtprs,
+        R1_EXPERTS_PER_RANKS,
+        quants=quants,
+        world_size=world_size,
+        topk=R1_TOPK,
+        model_dim=R1_MODEL_DIM,
+        inter_dim=R1_INTER_DIM,
+        swiglu_limit=0.0,
+    )
     return jobs
 
 
