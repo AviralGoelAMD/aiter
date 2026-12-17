@@ -164,10 +164,12 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2),
         # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
         # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4) and
-        # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each) and
-        # M3.1 EP4 (2 x 2) and DeepSeek-R1 / V3 (3 MTPRs x 2 quants); one job
-        # serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4 + 3 * 2)
+        # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each),
+        # M3.1 EP4 (2 x 2), DeepSeek-R1 / V3 (3 MTPRs x 2 quants) and Muse Spark
+        # EP8 / EP4 (6 MTPRs each, a4w4); one job serves every rank.
+        self.assertEqual(
+            len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4 + 3 * 2 + 2 * 6
+        )
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(
@@ -443,8 +445,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_muse_spark_profile(self):
         """Muse Spark as vLLM builds its MoE layers: A4W4 with the zero-centered post-GEMM2
-        RMSNorm on the staged MoE's separated gate/up W1, at every large-input capacity of EP8
-        and EP4, and MegaMoEV2 built with them. No other profile takes the norm or separated W1.
+        RMSNorm on separated gate/up W1 (AITER's 16x16 shuffle of [gate; up]), at every
+        large-input capacity of EP8 and EP4, and MegaMoEV2 built with them. No other profile
+        takes the norm or separated W1.
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (

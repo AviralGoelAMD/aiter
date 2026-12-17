@@ -115,6 +115,13 @@ R1_EXPERTS_PER_RANKS = (32,)
 R1_TOPK = 8
 R1_MODEL_DIM = 7168
 R1_INTER_DIM = 2048
+# Muse Spark profiles (EP8 and EP4, a4w4): post-GEMM2 RMSNorm, separated W1, every large-input capacity.
+MUSE_SPARK_PROFILES = ((8, 32), (4, 64))
+MUSE_SPARK_TOPK = 8
+MUSE_SPARK_MODEL_DIM = 4096
+MUSE_SPARK_INTER_DIM = 4096
+MUSE_SPARK_QUANTS = ("a4w4",)
+MUSE_SPARK_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
 # d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
 # builds the draft layers' instance at its max_num_tokens (the decode-capacity
@@ -158,6 +165,9 @@ def default_jobs(
     situ_linear_beta=1.0,
     combine_wire="auto",
     shared_in=False,
+    post_gemm2_rmsnorm=False,
+    post_gemm2_rms_zero_centered=False,
+    w1_gate_up="interleaved",
 ):
     """One job per (max tokens per rank, experts per rank, quant); the kernels
     take the rank at launch, so one job serves every rank. ``shared_in``: the
@@ -196,6 +206,9 @@ def default_jobs(
             "situ_linear_beta": situ_linear_beta,
             "combine_wire": combine_wire,
             "shared_in": shared_in,
+            "post_gemm2_rmsnorm": post_gemm2_rmsnorm,
+            "post_gemm2_rms_zero_centered": post_gemm2_rms_zero_centered,
+            "w1_gate_up": w1_gate_up,
         }
         for mtpr in mtprs
         for experts_per_rank in experts_per_ranks
@@ -219,10 +232,10 @@ def production_jobs(
     layers' topk-3 instances on each of those EP widths
     (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
     (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only),
-    MiniMax-M3.1 EP4 (``m31_mtprs``) and DeepSeek-R1 / V3. The V4.1-Flash
-    target layers' profiles pass ``shared_in`` (ATOM's
-    ``attach_mega_shared_expert``); the draft layers and the other models
-    keep their shared expert apart.
+    MiniMax-M3.1 EP4 (``m31_mtprs``), DeepSeek-R1 / V3 and Muse Spark (a4w4 in
+    ``quants`` only, ``muse_spark_mtprs``). The V4.1-Flash target layers'
+    profiles pass ``shared_in`` (ATOM's ``attach_mega_shared_expert``); the
+    draft layers and the other models keep their shared expert apart.
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -311,6 +324,20 @@ def production_jobs(
         inter_dim=R1_INTER_DIM,
         swiglu_limit=0.0,
     )
+    for muse_world_size, muse_experts_per_rank in MUSE_SPARK_PROFILES:
+        jobs += default_jobs(
+            muse_spark_mtprs,
+            (muse_experts_per_rank,),
+            quants=tuple(q for q in quants if q in MUSE_SPARK_QUANTS),
+            world_size=muse_world_size,
+            topk=MUSE_SPARK_TOPK,
+            model_dim=MUSE_SPARK_MODEL_DIM,
+            inter_dim=MUSE_SPARK_INTER_DIM,
+            swiglu_limit=0.0,
+            post_gemm2_rmsnorm=True,
+            post_gemm2_rms_zero_centered=True,
+            w1_gate_up="separated",
+        )
     return jobs
 
 
@@ -369,7 +396,7 @@ def _weights(job: dict, device) -> dict:
     w2 = empty(experts, model_dim, inter_dim // 2, dtype=dtypes.fp4x2)
     w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
     if job["w1_gate_up"] == "separated":
-        # The staged MoE's W1: AITER's 16x16 shuffle of the [gate; up] rows.
+        # AITER's 16x16 shuffle of the [gate; up] rows.
         w1 = shuffle_weight(w1, (16, 16))
     else:
         w1 = shuffle_weight_a16w4(w1, 16, True)
@@ -400,7 +427,6 @@ def _moe_kwargs(job: dict) -> dict:
         "post_gemm2_rmsnorm": job["post_gemm2_rmsnorm"],
         "post_gemm2_rms_zero_centered": job["post_gemm2_rms_zero_centered"],
         "w1_gate_up": job["w1_gate_up"],
-        "routed": True,
     }
 
 
@@ -419,22 +445,7 @@ def compile_one_config(**job):
             # Imported only now: without mori, its stand-in must be in place.
             from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-            moe = MegaMoEV2(
-                rank=0,
-                world_size=job["world_size"],
-                model_dim=job["model_dim"],
-                inter_dim=job["inter_dim"],
-                experts=job["experts_per_rank"] * job["world_size"],
-                topk=job["topk"],
-                quant=job["quant"],
-                max_tok_per_rank=job["mtpr"],
-                swiglu_limit=job["swiglu_limit"],
-                act=job["act"],
-                situ_beta=job["situ_beta"],
-                situ_linear_beta=job["situ_linear_beta"],
-                combine_wire=job["combine_wire"],
-                **_weights(job, device),
-            )
+            moe = MegaMoEV2(**_moe_kwargs(job), **_weights(job, device))
             if job["shared_in"]:
                 moe.prepare_shared_in()
             moe.preload_aot_bundles()
